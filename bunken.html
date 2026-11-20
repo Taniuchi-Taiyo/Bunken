@@ -1075,6 +1075,8 @@ let STORAGE_STATE = {
   remoteScanInFlight: null,
   remoteLastSeenSavedAt: '',
   remoteLastSeenFingerprint: '',
+  remoteFileStamp: '',
+  syncBaselineVersion: 0,
   realtimeSync: true
 };
 
@@ -1460,6 +1462,7 @@ function formatDiffBadge(diff) {
 
 function setSyncBaseline(data) {
   STORAGE_STATE.syncBaseline = canonicalizeLibraryData(data || {});
+  STORAGE_STATE.syncBaselineVersion++;
   STORAGE_STATE.localDiff = { added: 0, removed: 0, modified: 0 };
   STORAGE_STATE.remoteDiff = { added: 0, removed: 0, modified: 0 };
   putSetting('syncBaseline', STORAGE_STATE.syncBaseline).catch(err => console.warn('sync baseline save failed', err));
@@ -1483,16 +1486,33 @@ async function refreshRemoteDiff() {
   if (STORAGE_STATE.remoteScanInFlight) return STORAGE_STATE.remoteScanInFlight;
 
   STORAGE_STATE.remoteScanInFlight = (async () => {
+    let unchanged = false;
     try {
       const ok = await ensureFolderPermission(STORAGE_STATE.folderHandle, { request: false });
       if (!ok) throw new Error(t('保存先フォルダへのアクセス権限がありません'));
       let remoteData = { papers: [], collections: [] };
+      let remoteFile = null;
       try {
-        remoteData = await readJsonFile(STORAGE_STATE.folderHandle, 'bunken-library.json');
+        remoteFile = await (await STORAGE_STATE.folderHandle.getFileHandle('bunken-library.json')).getFile();
       } catch (e) {
+        STORAGE_STATE.remoteFileStamp = '';
         STORAGE_STATE.remoteDiff = computeLibraryDiff(STORAGE_STATE.syncBaseline, remoteData);
         return STORAGE_STATE.remoteDiff;
       }
+      // Polled every few seconds: skip reading/parsing/diffing when neither the file nor the baseline changed.
+      const stamp = `${remoteFile.lastModified}|${remoteFile.size}|${STORAGE_STATE.syncBaselineVersion}`;
+      if (stamp === STORAGE_STATE.remoteFileStamp) {
+        unchanged = true;
+        return STORAGE_STATE.remoteDiff;
+      }
+      try {
+        remoteData = JSON.parse(await remoteFile.text());
+      } catch (e) {
+        STORAGE_STATE.remoteFileStamp = '';
+        STORAGE_STATE.remoteDiff = computeLibraryDiff(STORAGE_STATE.syncBaseline, { papers: [], collections: [] });
+        return STORAGE_STATE.remoteDiff;
+      }
+      STORAGE_STATE.remoteFileStamp = stamp;
       const fp = stableFingerprint(remoteData);
       STORAGE_STATE.remoteLastSeenFingerprint = fp;
       STORAGE_STATE.remoteLastSeenSavedAt = remoteData.savedAt || '';
@@ -1503,7 +1523,7 @@ async function refreshRemoteDiff() {
       return STORAGE_STATE.remoteDiff;
     } finally {
       STORAGE_STATE.remoteScanInFlight = null;
-      if (document.getElementById('sidebar')) renderSidebar();
+      if (!unchanged && document.getElementById('sidebar')) renderSidebar();
     }
   })();
 
@@ -1665,6 +1685,7 @@ async function clearStorageFolder() {
     await deleteSetting('storageFolderName');
     await deleteSetting('lastSyncedAt');
     await deleteSetting('syncedPaths');
+    await deleteSetting('syncedFileState');
     await deleteSetting('syncBaseline');
   } catch (e) {
     console.error(e);
@@ -1693,6 +1714,22 @@ async function removeRelativePath(rootHandle, relPath) {
     current = await current.getDirectoryHandle(parts[i]);
   }
   await current.removeEntry(parts[parts.length - 1]);
+}
+
+// Writes an attachment only when it differs from what the previous sync wrote.
+// sig identifies the IndexedDB record (id + updatedAt + size); prevState maps path -> sig.
+// Returns true when the file was (re)written.
+async function writeBlobIfChanged(dirHandle, fileName, rec, relPath, prevState, nextState) {
+  const sig = `${rec.id || ''}|${rec.updatedAt || ''}|${rec.blob.size}`;
+  nextState[relPath] = sig;
+  let existing = null;
+  try { existing = await (await dirHandle.getFileHandle(fileName)).getFile(); } catch (_) {}
+  // No record yet (e.g. right after loading from this folder): an existing file of the same size
+  // under the same deterministic name is taken as the same file.
+  const known = Object.prototype.hasOwnProperty.call(prevState, relPath);
+  if (existing && existing.size === rec.blob.size && (!known || prevState[relPath] === sig)) return false;
+  await writeBlobToFile(dirHandle, fileName, rec.blob);
+  return true;
 }
 
 async function writeJsonFile(rootHandle, fileName, data) {
@@ -1849,6 +1886,10 @@ async function syncAllDataToChosenFolder(showToast = false) {
     const usedPdfNames = new Set();
     const usedSupplementNames = new Set();
 
+    const prevFileStateRaw = await getSetting('syncedFileState');
+    const prevFileState = (prevFileStateRaw && typeof prevFileStateRaw === 'object') ? prevFileStateRaw : {};
+    const nextFileState = {};
+
     const nextPapers = S.papers.map(paper => normalizePaper(JSON.parse(JSON.stringify(paper))));
     for (const paper of nextPapers) {
       if (paper.hasPdf && paper.pdfId) {
@@ -1856,9 +1897,9 @@ async function syncAllDataToChosenFolder(showToast = false) {
         if (rec && rec.blob) {
           const ext = getFileExtension(paper.pdfOriginalName || paper.pdfName || rec.name || 'paper.pdf', rec.type || 'application/pdf', 'pdf');
           const storedName = dedupeFileName(buildStoredFileName(paper, { kind: 'pdf', ext }), usedPdfNames);
-          await writeBlobToFile(pdfDir, storedName, rec.blob);
           paper.pdfName = storedName;
           paper.pdfPath = `pdfs/${storedName}`;
+          await writeBlobIfChanged(pdfDir, storedName, rec, paper.pdfPath, prevFileState, nextFileState);
           currentPaths.push(paper.pdfPath);
         }
       }
@@ -1869,9 +1910,9 @@ async function syncAllDataToChosenFolder(showToast = false) {
           const ext = getFileExtension(meta.originalName || meta.name || rec.name || 'attachment', rec.type || meta.type || 'application/octet-stream', 'bin');
           const slot = Number.isFinite(meta.slot) ? meta.slot : 1;
           const storedName = dedupeFileName(buildStoredFileName(paper, { kind: 'supplement', slot, ext }), usedSupplementNames);
-          await writeBlobToFile(suppDir, storedName, rec.blob);
           meta.name = storedName;
           meta.path = `supplementals/${storedName}`;
+          await writeBlobIfChanged(suppDir, storedName, rec, meta.path, prevFileState, nextFileState);
           currentPaths.push(meta.path);
         }
       }
@@ -1904,6 +1945,7 @@ async function syncAllDataToChosenFolder(showToast = false) {
     STORAGE_STATE.remoteLastSeenSavedAt = exportData.savedAt;
     STORAGE_STATE.remoteLastSeenFingerprint = stableFingerprint(exportData);
     await putSetting('syncedPaths', currentPaths);
+    await putSetting('syncedFileState', nextFileState);
     await putSetting('lastSyncedAt', STORAGE_STATE.lastSyncedAt);
     await putSetting('storageFolderName', STORAGE_STATE.folderName || handle.name || '');
     await putSetting('syncBaseline', STORAGE_STATE.syncBaseline);
@@ -1911,7 +1953,7 @@ async function syncAllDataToChosenFolder(showToast = false) {
     STORAGE_STATE.syncSuspended = true;
     try { save(); } finally { STORAGE_STATE.syncSuspended = false; }
     if (STORAGE_STATE.realtimeSync) startRemoteWatch();
-    await refreshRemoteDiff();
+    else await refreshRemoteDiff();
     render();
     if (showToast) toast(t('保存先フォルダへ同期しました'));
     return true;
