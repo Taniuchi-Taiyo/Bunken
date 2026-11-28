@@ -919,7 +919,7 @@ const I18N_EN = {
   "文献を編集": "Edit paper",
   "保存": "Save",
   "DOI または arXiv ID": "DOI or arXiv ID",
-  "例: 10.1021/jacs.0c00000 または 2301.12345": "e.g. 10.1021/jacs.0c00000 or 2301.12345",
+  "例: 10.1021/jacs.0c00000、DOIリンク または 2301.12345": "e.g. 10.1021/jacs.0c00000, a DOI link, or 2301.12345",
   "🔍 取得": "🔍 Fetch",
   "BibTeX を貼り付け": "Paste BibTeX",
   "解析する": "Parse",
@@ -2708,7 +2708,17 @@ async function fetchArxiv(raw) {
 const DOI_RE = /\b10\.\d{4,9}\/[-._;()/:A-Z0-9]+/ig;
 
 function normalizeDoi(value) {
-  return String(value || '').trim()
+  let s = String(value || '').trim();
+  // Accept any link that carries a DOI: doi.org, institutional proxies such as
+  // https://doi-org.kyoto-u.idm.oclc.org/10.1021/..., EZproxy login?url=..., and
+  // publisher pages like https://pubs.acs.org/doi/full/10.1021/...
+  if (/^(?:https?:\/\/|www\.|[\w-]+(?:\.[\w-]+)+\/)/i.test(s)) {
+    let decoded = s;
+    try { decoded = decodeURIComponent(s); } catch { /* keep raw */ }
+    const m = decoded.match(/\b(10\.\d{4,9}\/[^\s?#&"']+)/);
+    if (m) s = m[1];
+  }
+  return s
     .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
     .replace(/^doi:\s*/i, '')
     .replace(/\s+/g, '')
@@ -3468,7 +3478,7 @@ function renderModalBody() {
       <div class="fg">
         <label class="fl">${t('DOI または arXiv ID')}</label>
         <div class="fetch-row">
-          <input class="fi" id="doi-in" placeholder="${t('例: 10.1021/jacs.0c00000 または 2301.12345')}">
+          <input class="fi" id="doi-in" placeholder="${t('例: 10.1021/jacs.0c00000、DOIリンク または 2301.12345')}">
           <button class="btn-fetch" type="button" id="fetch-btn" data-action="do-fetch">${t('🔍 取得')}</button>
         </div>
         <div class="fs" id="fetch-st" role="status" aria-live="polite"></div>
@@ -3704,11 +3714,7 @@ async function saveModal() {
    DUPLICATE CHECK
 ============================================================ */
 function normalizeDuplicateDoi(value) {
-  return sanitizeText(value, 256)
-    .replace(/^https?:\/\/(dx\.)?doi\.org\//i, '')
-    .replace(/^doi:/i, '')
-    .replace(/\s+/g, '')
-    .toLowerCase();
+  return normalizeDoi(sanitizeText(value, 256)).toLowerCase();
 }
 
 function normalizeDuplicateArxiv(value) {
@@ -3925,7 +3931,7 @@ function paperMarkdown(p, index) {
     .map(id => S.collections.find(c => c.id === id)?.name || id)
     .map(plainText);
   const links = [
-    p.doi ? `https://doi.org/${String(p.doi).replace(/^https?:\/\/(dx\.)?doi\.org\//i, '')}` : '',
+    p.doi ? `https://doi.org/${normalizeDoi(p.doi)}` : '',
     p.url || '',
     p.arxivId ? `https://arxiv.org/abs/${p.arxivId}` : ''
   ].filter(Boolean);
